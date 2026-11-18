@@ -106,7 +106,9 @@ async def extract_fields_from_bytes(
                 if image_bytes is None:
                     image_bytes = pdf_to_image_bytes(file_bytes)
                     media_type = "image/png"
-                llm_result = await extract_with_ollama(image_bytes, media_type, active_schema, array_field)
+                llm_result = await extract_with_ollama(
+                    text, image_bytes, media_type, active_schema, array_field
+                )
             else:
                 from app.llm_extractor import extract_with_llm
                 llm_result = await extract_with_llm(text, image_bytes, media_type)

@@ -210,7 +210,10 @@ class ExtractionSchemaBase(BaseModel):
     # and PARSE the one relevant to this module, so the other stays empty and
     # doesn't dilute the model's attention via the prompt text itself.
 
-async def extract_with_ollama(image_bytes: bytes, media_type: str, schema: dict, array_field: str) -> dict:
+async def extract_with_ollama(
+    text: str | None, image_bytes: bytes | None, media_type: str | None,
+    schema: dict, array_field: str,
+) -> dict:
     field_list = "\n".join(f"- {k}: {v}" for k, v in schema.items())
 
     if array_field == "subject_wise_marks":
@@ -243,14 +246,23 @@ async def extract_with_ollama(image_bytes: bytes, media_type: str, schema: dict,
         f"add an entry to 'fields' with field_name (must match exactly), value, and confidence.\n\n{field_list}\n\n"
         f"{array_instruction}"
     )
+    if text:
+        user_prompt += f"\n\nDocument text extracted from all pages:\n{text[:15000]}"
+
+    if not text and not image_bytes:
+        raise ExtractionError("No text or image available for extraction")
 
     keep_alive_value = settings.ollama_keep_alive
     if keep_alive_value.strip() == "-1":
         keep_alive_value = -1
 
+    message = {"role": "user", "content": user_prompt}
+    if image_bytes:
+        message["images"] = [image_bytes]
+
     response = client.chat(
         model=settings.ollama_model,
-        messages=[{"role": "user", "content": user_prompt, "images": [image_bytes]}],
+        messages=[message],
         format=ExtractionSchemaBase.model_json_schema(),
         options={"temperature": 0, "num_ctx": 12288, "num_predict": 2048},
         keep_alive=keep_alive_value,

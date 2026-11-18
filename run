@@ -1,0 +1,10 @@
+cd extraction-service 
+python -m venv venv  
+
+# activate it 
+source venv/bin/activate # Mac/Linux 
+venv\Scripts\activate # Windows"
+
+uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
+
+#Run Tests
