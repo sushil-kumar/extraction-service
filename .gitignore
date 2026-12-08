@@ -73,9 +73,9 @@ coverage.xml
 # ==========================================
 # Environment Variables & Secrets (CRITICAL)
 # ==========================================
-.env
-.env.*
-!.env.example
+# .env
+# .env.*
+# !.env.example
 .venv
 pip-log.txt
 pip-delete-this-directory.txt
