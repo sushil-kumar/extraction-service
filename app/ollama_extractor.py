@@ -2,12 +2,16 @@ import json
 import re
 import ast
 import logging
+import io
 from ollama import Client
 from pydantic import BaseModel
+from PIL import Image
 from app.config import settings
 from app.extraction_utils import filter_placeholders
 
 logger = logging.getLogger(__name__)
+
+OLLAMA_IMAGE_MAX_SIDE = 1280
 
 client = Client(host=settings.ollama_host)
 
@@ -210,6 +214,23 @@ class ExtractionSchemaBase(BaseModel):
     # and PARSE the one relevant to this module, so the other stays empty and
     # doesn't dilute the model's attention via the prompt text itself.
 
+
+def _resize_image_for_ollama(image_bytes: bytes) -> bytes:
+    with Image.open(io.BytesIO(image_bytes)) as image:
+        if max(image.size) <= OLLAMA_IMAGE_MAX_SIDE:
+            return image_bytes
+
+        image_format = image.format or "PNG"
+        image.thumbnail(
+            (OLLAMA_IMAGE_MAX_SIDE, OLLAMA_IMAGE_MAX_SIDE),
+            Image.Resampling.LANCZOS,
+        )
+        output = io.BytesIO()
+        save_options = {"quality": 90} if image_format in {"JPEG", "WEBP"} else {}
+        image.save(output, format=image_format, **save_options)
+        return output.getvalue()
+
+
 async def extract_with_ollama(
     text: str | None, image_bytes: bytes | None, media_type: str | None,
     schema: dict, array_field: str,
@@ -258,13 +279,21 @@ async def extract_with_ollama(
 
     message = {"role": "user", "content": user_prompt}
     if image_bytes:
-        message["images"] = [image_bytes]
+        message["images"] = [_resize_image_for_ollama(image_bytes)]
 
     response = client.chat(
         model=settings.ollama_model,
         messages=[message],
         format=ExtractionSchemaBase.model_json_schema(),
-        options={"temperature": 0, "num_ctx": 12288, "num_predict": 2048},
+        options={
+            "temperature": 0,
+            "top_k": 1,
+            "num_ctx": 12288,
+            "num_predict": 2048,
+            "num_thread": 16,
+            "repeat_penalty": 1.0,
+        },
+        think=False,
         keep_alive=keep_alive_value,
     )
 
@@ -275,13 +304,35 @@ async def extract_with_ollama(
     if isinstance(response, dict):
         message = response.get("message")
         content = message.get("content") if message else None
+        thinking = message.get("thinking") if message else None
+        done_reason = response.get("done_reason")
+        eval_count = response.get("eval_count")
+        total_duration = response.get("total_duration")
     else:
         message = getattr(response, "message", None)
         content = getattr(message, "content", None) if message else None
+        thinking = getattr(message, "thinking", None) if message else None
+        done_reason = getattr(response, "done_reason", None)
+        eval_count = getattr(response, "eval_count", None)
+        total_duration = getattr(response, "total_duration", None)
 
     if content is None:
         logger.error(f"Ollama response had no message content. Full response: {response}")
         raise ExtractionError("Ollama response contained no content")
+
+    if not isinstance(content, str) or not content.strip():
+        logger.error(
+            "Ollama returned empty content (model=%s, done_reason=%s, eval_count=%s, "
+            "total_duration=%s, thinking_chars=%s)",
+            settings.ollama_model,
+            done_reason,
+            eval_count,
+            total_duration,
+            len(thinking) if isinstance(thinking, str) else 0,
+        )
+        raise ExtractionError(
+            f"Ollama returned empty content (done_reason={done_reason or 'unknown'})"
+        )
 
     logger.info(f"Ollama raw content: {content!r}")
 
