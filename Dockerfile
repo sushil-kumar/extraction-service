@@ -1,4 +1,4 @@
-FROM python:3.11-slim AS base
+FROM python:3.15-slim AS base
 
 # tesseract-ocr is a system binary, not a pip package — pytesseract just wraps it
 RUN apt-get update && apt-get install -y --no-install-recommends \
