@@ -123,7 +123,8 @@ async def extract_fields_from_bytes(
                     if field not in extracted or (
                         use_regex_fallback
                         and (
-                            regex_quality_note is not None
+                            settings.llm_provider == "ollama"
+                            or regex_quality_note is not None
                             or (
                                 current_score < LOW_CONFIDENCE_THRESHOLD
                                 and llm_score > current_score
