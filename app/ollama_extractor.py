@@ -29,62 +29,99 @@ Rules:
   at all, in ANY language. Do not write "not mentioned" or any equivalent phrase in English,
   Hindi, Marathi, or any other language — simply omit that field_name entirely from the
   'fields' array.
+- Leave top-level arrays empty when the corresponding data is not visible in the document.
 - confidence is a 0.0-1.0 score for how certain you are about that field's value.
 - Normalize dates to YYYY-MM-DD.
-- Subject-wise marks are IMPORTANT and MUST be extracted whenever a marks table is present:
-  add one entry per subject to the 'subject_wise_marks' array, with subject name and marks
-  obtained. Do not put subject marks into 'fields'.
-- Subject marks are copied exactly as printed, digit by digit — never truncated or adjusted
-  to "look normal." EXAMPLE: a composite subject like "Fresh Water Fish Culture" can be worth
-  200 total marks, so a mark of "186" (three digits, greater than 100) is correct and must
-  NOT be shortened to "86" just because most other subjects on the same marksheet cap at 100.
-- On a marksheet's 'Total Marks' row, do not confuse the maximum possible total with the
-  actual total obtained — they appear as two separate numbers. EXAMPLE: "Total Marks: 600 |
-  398 | THREE HUNDRED AND NINETYEIGHT" — the correct total_marks value is 398 (confirmed by
-  the word form), NOT 600 (which is the maximum).
-- If the document has no subject-wise marks table at all (e.g. leaving certificates, caste
-  certificates), do NOT add any entries to 'subject_wise_marks' — leave the array completely
-  empty rather than adding a placeholder entry.
+{marksheet_rules}
 - Reference/document numbers are ALWAYS a single field, even when part of the number is
   handwritten and part is printed. Never split one reference number across two separate
   field entries. EXAMPLE: if a document shows a printed line reading "No. MSC/SR/OBC/" then
   a handwritten insertion "R-4921" then printed "/200", the correct output is ONE field
   entry with value "MSC/SR/OBC/R-4921/200" — not two entries, one for the prefix and one
   for the handwritten part.
-- Geographic details appear in different patterns depending on document type. Two common
-  patterns on Maharashtra documents:
-  1. "Village X in District Y, State of Z" — extract village, district, and state directly.
-  2. "Place, Tal. Taluka (District)" e.g. "Chinchgharpada, Tal. Wada (Thane)" — here "Tal."
-     introduces the TALUKA (not district), and the bracketed name afterward is the DISTRICT.
-     Do not put the Taluka value into 'district' — use the 'taluka' field for it. Only put
-     a value into 'state' if a state name is explicitly present; do not infer or guess it.
-- When a date is given BOTH in words and in bracketed numeric form, read each digit of the
-  bracketed form carefully, one at a time, and cross-check the decade/unit digits specifically
-  against the spelled-out words. EXAMPLE: "Twenty December Nineteen Eighty Two (20/12/1982)"
-  — the words "Eighty Two" confirm the year ends in 82, so the correct date_of_birth is
-  "1982-12-20". Do not transpose or misread digits in the bracketed form; if the two forms
-  genuinely conflict after careful digit-by-digit reading, lower your confidence score for
-  that field rather than guessing.
-- On the FRONT of an Aadhaar card specifically, the 12-digit Aadhaar number usually appears
-  with NO label at all — just three groups of 4 digits at the bottom of the card (format:
-  'XXXX XXXX XXXX'). This unlabeled number IS the Aadhaar number. If document_type is
-  aadhaar_card and you see an unlabeled 12-digit number in this exact grouped format, route
-  it to 'aadhaar_number' — do NOT put it in 'document_number', 'roll_number', or
-  'certificate_number', even though it has no visible label.
-- Standard Aadhaar cards show ONLY: name, date of birth, gender, address, and Aadhaar number
-  (plus the issuing authority "Unique Identification Authority of India"). They do NOT
-  normally include a father's or mother's name field. Do not populate father_name or
-  mother_name for an aadhaar_card unless there is an explicit, clearly labeled "Father's
-  Name" or "S/O" field printed on the card — never infer a name from a signature, stamp, or
-  unrelated text elsewhere on the document.
-- On a PAN card, the PAN number often appears on its OWN line, directly below a section
-  heading ("Permanent Account Number Card" / "स्थायी लेखा संख्या कार्ड"), rather than inline
-  with a "PAN No:" label. The value itself is always exactly 10 characters: 5 uppercase
-  letters + 4 digits + 1 uppercase letter (e.g. 'BPJPS8242D'). If document_type is pan_card
-  and you see a standalone 10-character code matching this exact pattern anywhere on the
-  card, extract it as 'pan_number' — do not skip it just because there's no inline label
-  directly touching it.
+{geographic_rules}
+{date_conflict_rules}
+{aadhaar_rules}
+{pan_rules}
 """
+
+MARKSHEET_RULES = """Marksheet-specific rules:
+- When a marks table is present, extract each subject mark only into the subject_wise_marks
+  array, copying each value exactly; composite subjects may have marks above 100.
+- Distinguish marks obtained from maximum marks on the Total Marks row; cross-check any
+  spelled-out total.
+"""
+
+GEOGRAPHIC_RULES = """Geographic rules:
+- Extract village, district, and state directly when explicitly stated. In "Place, Tal. Taluka
+  (District)", Tal. introduces the taluka and the bracketed name is the district. Extract state
+  only when explicitly stated; do not infer it.
+"""
+
+DATE_CONFLICT_RULES = """Date-reading rule:
+- When a date appears in words and numeric form, cross-check every numeric digit against the
+  words. If they conflict, lower confidence rather than guessing.
+"""
+
+AADHAAR_RULES = """Aadhaar-specific rules:
+- The front-card Aadhaar number may be unlabeled and printed as three groups of four digits.
+  Route it to aadhaar_number, not document_number, roll_number, or certificate_number.
+- Standard Aadhaar cards normally show name, date of birth, gender, address, and Aadhaar
+  number, plus the Unique Identification Authority of India when visible. Do not infer a
+  parent's name unless a Father's Name or S/O field is explicitly shown.
+"""
+
+PAN_RULES = """PAN-specific rules:
+- A PAN may be printed on its own line without a nearby label. Extract a standalone code in
+  the exact format five uppercase letters, four digits, one uppercase letter as pan_number.
+"""
+
+
+def _is_marksheet_document(text: str | None) -> bool:
+    lowered_text = (text or "").lower()
+    has_identity_clue = any(
+        clue in lowered_text
+        for clue in (
+            "aadhaar", "aadhar", "uidai", "आधार", "pan card", "pan_card",
+            "permanent account number", "स्थायी लेखा संख्या",
+        )
+    )
+    has_marksheet_clue = any(
+        clue in lowered_text
+        for clue in ("marksheet", "mark sheet", "marks obtained", "subject-wise marks", "total marks")
+    )
+    return has_marksheet_clue and not has_identity_clue
+
+
+def _build_system_prompt(text: str | None, array_field: str) -> str:
+    lowered_text = (text or "").lower()
+    has_aadhaar_clue = any(
+        clue in lowered_text for clue in ("aadhaar", "aadhar", "uidai", "आधार")
+    )
+    has_pan_clue = any(
+        clue in lowered_text
+        for clue in (
+            "pan card", "pan_card", "permanent account number", "income tax department",
+            "स्थायी लेखा संख्या",
+        )
+    )
+    has_marksheet_clue = _is_marksheet_document(text)
+    has_geographic_clue = any(
+        clue in lowered_text
+        for clue in ("taluka", "tal.", "village", "domicile", "khata", "survey number")
+    ) or array_field == "land_owners"
+    has_date_words_and_digits = bool(
+        re.search(r"\b(?:nineteen|eighteen|twenty)\b.{0,50}\b\d{1,2}[/-]\d{1,2}[/-]\d{2,4}\b", lowered_text)
+    )
+
+    return SYSTEM_PROMPT.format(
+        marksheet_rules=MARKSHEET_RULES if has_marksheet_clue else "",
+        geographic_rules=GEOGRAPHIC_RULES if has_geographic_clue else "",
+        date_conflict_rules=DATE_CONFLICT_RULES if has_date_words_and_digits else "",
+        aadhaar_rules=AADHAAR_RULES if has_aadhaar_clue else "",
+        pan_rules=PAN_RULES if has_pan_clue else "",
+    )
+
 
 class ExtractionError(Exception):
     pass
@@ -237,7 +274,7 @@ async def extract_with_ollama(
 ) -> dict:
     field_list = "\n".join(f"- {k}: {v}" for k, v in schema.items())
 
-    if array_field == "subject_wise_marks":
+    if array_field == "subject_wise_marks" and _is_marksheet_document(text):
         array_instruction = (
             f"IMPORTANT — subject-wise marks: do NOT create a field_name called 'subjects', "
             f"'subject_wise_marks', or 'subjects_marks' inside 'fields'. Instead, use the "
@@ -262,7 +299,7 @@ async def extract_with_ollama(
         array_instruction = ""
 
     user_prompt = (
-        f"{SYSTEM_PROMPT}\n\n"
+        f"{_build_system_prompt(text, array_field)}\n\n"
         f"Extract any of these fields present in the document. For each one found, "
         f"add an entry to 'fields' with field_name (must match exactly), value, and confidence.\n\n{field_list}\n\n"
         f"{array_instruction}"
@@ -280,6 +317,9 @@ async def extract_with_ollama(
     message = {"role": "user", "content": user_prompt}
     if image_bytes:
         message["images"] = [_resize_image_for_ollama(image_bytes)]
+
+    logger.info("Sending request to Ollama model %s with user prompt length %d, Prompt:\n%s",
+                settings.ollama_model, len(user_prompt), user_prompt)
 
     response = client.chat(
         model=settings.ollama_model,
@@ -321,6 +361,7 @@ async def extract_with_ollama(
         raise ExtractionError("Ollama response contained no content")
 
     if not isinstance(content, str) or not content.strip():
+        thinking_chars = len(thinking) if isinstance(thinking, str) else 0
         logger.error(
             "Ollama returned empty content (model=%s, done_reason=%s, eval_count=%s, "
             "total_duration=%s, thinking_chars=%s)",
@@ -328,8 +369,17 @@ async def extract_with_ollama(
             done_reason,
             eval_count,
             total_duration,
-            len(thinking) if isinstance(thinking, str) else 0,
+            thinking_chars,
         )
+        if done_reason == "length" and thinking_chars:
+            message = (
+                "Ollama exhausted its generation limit while producing thinking tokens, "
+                "without returning final content; think=False was requested. Verify the "
+                "Ollama server supports the model's thinking controls."
+            )
+            if settings.ollama_model.lower().startswith("qwen3-vl"):
+                message += " Qwen3-VL requires Ollama 0.12.7 or newer."
+            raise ExtractionError(message)
         raise ExtractionError(
             f"Ollama returned empty content (done_reason={done_reason or 'unknown'})"
         )
