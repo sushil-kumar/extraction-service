@@ -1,5 +1,5 @@
 import logging
-from app.ocr import get_document_text, pdf_to_image_bytes
+from app.ocr import get_document_text_with_source, pdf_to_image_bytes
 from app.rules_extractor import extract_with_rules
 from app.mapping_profiles import apply_mapping
 from app.config import settings
@@ -18,6 +18,15 @@ logger = logging.getLogger(__name__)
 # LLM call succeeded — not just as a fallback when it fails outright.
 ALWAYS_SUPPLEMENT_FIELDS = {"caste_category", "pan_number", "aadhaar_number"}
 LOW_CONFIDENCE_THRESHOLD = 0.7
+RICH_PDF_TEXT_MIN_ALNUM = 120
+RICH_PDF_TEXT_MIN_WORDS = 15
+
+
+def _has_rich_native_pdf_text(text: str) -> bool:
+    return (
+        sum(character.isalnum() for character in text) >= RICH_PDF_TEXT_MIN_ALNUM
+        and len(text.split()) >= RICH_PDF_TEXT_MIN_WORDS
+    )
 
 
 async def extract_fields_from_bytes(
@@ -30,7 +39,7 @@ async def extract_fields_from_bytes(
     use_regex_fallback = module_config["use_regex_fallback"]
     array_field = module_config["array_field"]
 
-    text = get_document_text(file_bytes, content_type)
+    text, text_source = get_document_text_with_source(file_bytes, content_type)
 
     extracted = {}
     confidence = {}
@@ -103,7 +112,14 @@ async def extract_fields_from_bytes(
                 llm_result = await extract_with_gemini(text, image_bytes, media_type, active_schema, array_field)
             elif settings.llm_provider == "ollama":
                 from app.ollama_extractor import extract_with_ollama
-                if image_bytes is None:
+                if (
+                    content_type == "application/pdf"
+                    and image_bytes is None
+                    and (
+                        text_source != "native_pdf"
+                        or not _has_rich_native_pdf_text(text)
+                    )
+                ):
                     image_bytes = pdf_to_image_bytes(file_bytes)
                     media_type = "image/png"
                 llm_result = await extract_with_ollama(

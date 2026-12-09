@@ -44,12 +44,12 @@ def ocr_image_bytes(image_bytes: bytes) -> str:
         logger.error(f"Tesseract OCR failed: {e}")
         return ""
 
-def get_document_text(file_bytes: bytes, content_type: str) -> str:
-    """Single entry point: returns best-effort free-tier text for any supported type."""
+def get_document_text_with_source(file_bytes: bytes, content_type: str) -> tuple[str, str]:
+    """Return best-effort text and whether it came from a PDF text layer or OCR."""
     if content_type == "application/pdf":
         text = extract_text_from_pdf(file_bytes)
         if text:
-            return text
+            return text, "native_pdf"
         # Scanned PDF — render and OCR every page, not just the first one.
         try:
             with fitz.open(stream=file_bytes, filetype="pdf") as doc:
@@ -57,12 +57,20 @@ def get_document_text(file_bytes: bytes, content_type: str) -> str:
                 for page in doc:
                     pix = page.get_pixmap(dpi=300)
                     page_text.append(ocr_image_bytes(pix.tobytes("png")))
-                return "\n\n".join(text for text in page_text if text).strip()
+                text = "\n\n".join(text for text in page_text if text).strip()
+                return text, "ocr" if text else "none"
         except Exception as e:
             logger.error(f"Scanned PDF OCR failed: {e}")
-            return ""
+            return "", "none"
 
     elif content_type in ("image/jpeg", "image/png", "image/webp"):
-        return ocr_image_bytes(file_bytes)
+        text = ocr_image_bytes(file_bytes)
+        return text, "ocr" if text else "none"
 
-    return ""
+    return "", "none"
+
+
+def get_document_text(file_bytes: bytes, content_type: str) -> str:
+    """Single entry point: returns best-effort free-tier text for any supported type."""
+    text, _ = get_document_text_with_source(file_bytes, content_type)
+    return text
