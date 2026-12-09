@@ -6,10 +6,12 @@ from unittest.mock import patch
 
 from PIL import Image
 
+from app.schemas.college_establishment import COLLEGE_ESTABLISHMENT_SCHEMA
 from app.schemas.student_documents import MASTER_SCHEMA
 from app.ollama_extractor import (
     ExtractionError,
     _build_system_prompt,
+    _get_num_predict,
     _select_student_schema,
     extract_with_ollama,
 )
@@ -47,6 +49,19 @@ class OllamaExtractorTests(unittest.TestCase):
         self.assertIn("aadhaar_number", schema)
         self.assertNotIn("percentage", schema)
 
+    def test_api_document_type_selects_fields_when_ocr_cannot_classify(self):
+        schema = _select_student_schema(
+            "x",
+            MASTER_SCHEMA,
+            "subject_wise_marks",
+            document_type=" Aadhaar Card ",
+        )
+
+        self.assertIn("aadhaar_number", schema)
+        self.assertIn("candidate_name", schema)
+        self.assertNotIn("roll_number", schema)
+        self.assertNotIn("percentage", schema)
+
     def test_weak_or_unrecognized_ocr_keeps_full_student_schema(self):
         weak_text = "Aadhaar card 12 34"
         unknown_text = (
@@ -62,6 +77,21 @@ class OllamaExtractorTests(unittest.TestCase):
             _select_student_schema(unknown_text, MASTER_SCHEMA, "subject_wise_marks"),
             MASTER_SCHEMA,
         )
+        self.assertIs(
+            _select_student_schema(
+                unknown_text, MASTER_SCHEMA, "subject_wise_marks", document_type="  "
+            ),
+            MASTER_SCHEMA,
+        )
+
+    def test_num_predict_scales_with_document_output_size(self):
+        aadhaar_text = "Aadhaar"
+        marksheet_text = "marksheet"
+
+        self.assertEqual(_get_num_predict(aadhaar_text, "subject_wise_marks", True), 768)
+        self.assertEqual(_get_num_predict(marksheet_text, "subject_wise_marks", True), 3072)
+        self.assertEqual(_get_num_predict("", "subject_wise_marks", False), 2048)
+        self.assertEqual(_get_num_predict("", "land_owners", False), 3072)
 
     def test_extraction_prompt_uses_filtered_student_fields(self):
         ocr_text = (
@@ -73,10 +103,10 @@ class OllamaExtractorTests(unittest.TestCase):
             "message": {
                 "content": json.dumps(
                     {
-                        "fields": [
-                            {"field_name": "candidate_name", "value": "Ravi Kumar", "confidence": 0.9},
-                            {"field_name": "percentage", "value": "90", "confidence": 0.9},
-                        ]
+                        "candidate_name": "Ravi Kumar",
+                        "percentage": "90",
+                        "date_of_birth": "",
+                        "confidence": {"candidate_name": 0.99},
                     }
                 )
             }
@@ -94,9 +124,135 @@ class OllamaExtractorTests(unittest.TestCase):
             )
 
         prompt = chat.call_args.kwargs["messages"][0]["content"]
+        response_schema = chat.call_args.kwargs["format"]
         self.assertIn("- aadhaar_number:", prompt)
         self.assertNotIn("- percentage:", prompt)
+        self.assertIn("flat JSON object", prompt)
+        self.assertIn("do not include confidence", prompt)
+        self.assertNotIn("fields", response_schema["properties"])
+        self.assertNotIn("confidence", response_schema["properties"])
+        self.assertIn("candidate_name", response_schema["properties"])
+        self.assertEqual(response_schema["required"], ["document_type"])
+        self.assertEqual(chat.call_args.kwargs["options"]["num_predict"], 768)
         self.assertEqual(result["extracted_fields"], {"candidate_name": "Ravi Kumar"})
+        self.assertEqual(result["confidence"], {"candidate_name": 0.7})
+
+    def test_explicit_document_type_filters_prompt_and_enables_type_rules(self):
+        image_bytes = make_image_bytes(16, 16)
+        response = {
+            "message": {
+                "content": json.dumps({"candidate_name": "Ravi Kumar"})
+            }
+        }
+
+        with patch("app.ollama_extractor.client.chat", return_value=response) as chat:
+            asyncio.run(
+                extract_with_ollama(
+                    "x",
+                    image_bytes,
+                    "image/png",
+                    MASTER_SCHEMA,
+                    "subject_wise_marks",
+                    document_type="aadhaar_card",
+                )
+            )
+
+        prompt = chat.call_args.kwargs["messages"][0]["content"]
+        self.assertIn("- aadhaar_number:", prompt)
+        self.assertNotIn("- percentage:", prompt)
+        self.assertIn("Aadhaar-specific rules:", prompt)
+        self.assertEqual(chat.call_args.kwargs["options"]["num_predict"], 768)
+
+    def test_flat_output_omits_empty_arrays_and_empty_array_values(self):
+        response = {
+            "message": {
+                "content": json.dumps(
+                    {
+                        "document_type": "marksheet",
+                        "candidate_name": "Ravi Kumar",
+                        "total_marks": "",
+                        "subject_wise_marks": [
+                            {"subject": "Mathematics", "marks_obtained": "91", "max_marks": None},
+                            {"subject": "", "marks_obtained": "", "max_marks": ""},
+                        ],
+                    }
+                )
+            }
+        }
+        ocr_text = (
+            "Statement of Marks marksheet candidate name Ravi Kumar total marks "
+            "subject wise marks mathematics 91 marks obtained"
+        )
+
+        with patch("app.ollama_extractor.client.chat", return_value=response) as chat:
+            result = asyncio.run(
+                extract_with_ollama(
+                    ocr_text,
+                    None,
+                    None,
+                    MASTER_SCHEMA,
+                    "subject_wise_marks",
+                )
+            )
+
+        self.assertEqual(
+            result["extracted_fields"],
+            {
+                "document_type": "marksheet",
+                "candidate_name": "Ravi Kumar",
+                "subjects_marks": [
+                    {"subject": "Mathematics", "marks_obtained": "91"}
+                ],
+            },
+        )
+        self.assertEqual(
+            result["confidence"],
+            {
+                "document_type": 0.7,
+                "candidate_name": 0.7,
+                "subjects_marks": 0.7,
+            },
+        )
+        self.assertEqual(chat.call_args.kwargs["options"]["num_predict"], 3072)
+
+    def test_flat_land_owner_array_omits_empty_optional_values(self):
+        response = {
+            "message": {
+                "content": json.dumps(
+                    {
+                        "document_type": "land_record",
+                        "district": "",
+                        "land_owners": [
+                            {
+                                "khata_number": "17",
+                                "owner_name": "Asha Patil",
+                                "area": "",
+                                "assessment": "",
+                            }
+                        ],
+                    }
+                )
+            }
+        }
+
+        with patch("app.ollama_extractor.client.chat", return_value=response):
+            result = asyncio.run(
+                extract_with_ollama(
+                    "Land record content",
+                    None,
+                    None,
+                    COLLEGE_ESTABLISHMENT_SCHEMA,
+                    "land_owners",
+                )
+            )
+
+        self.assertEqual(
+            result["extracted_fields"],
+            {
+                "document_type": "land_record",
+                "land_owners": [{"khata_number": "17", "owner_name": "Asha Patil"}],
+            },
+        )
 
     def test_aadhaar_prompt_omits_unrelated_document_rules(self):
         prompt = _build_system_prompt(
@@ -152,7 +308,7 @@ class OllamaExtractorTests(unittest.TestCase):
     def test_unknown_document_uses_generic_prompt(self):
         prompt = _build_system_prompt("Unrecognized document contents", "subject_wise_marks")
 
-        self.assertIn("Only include fields you can actually find explicit evidence", prompt)
+        self.assertIn("Only include keys for values you can actually find explicit evidence", prompt)
         self.assertNotIn("Marksheet-specific rules", prompt)
         self.assertNotIn("Aadhaar-specific rules", prompt)
 

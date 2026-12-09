@@ -32,6 +32,7 @@ def _has_rich_native_pdf_text(text: str) -> bool:
 async def extract_fields_from_bytes(
     file_bytes: bytes, content_type: str,
     profile_name: str | None = None, module: str | None = None,
+    document_type: str | None = None,
 ) -> dict:
     module_config = get_module_config(module)
     active_schema = module_config["schema"]
@@ -123,7 +124,12 @@ async def extract_fields_from_bytes(
                     image_bytes = pdf_to_image_bytes(file_bytes)
                     media_type = "image/png"
                 llm_result = await extract_with_ollama(
-                    text, image_bytes, media_type, active_schema, array_field
+                    text,
+                    image_bytes,
+                    media_type,
+                    active_schema,
+                    array_field,
+                    document_type=document_type,
                 )
             else:
                 from app.llm_extractor import extract_with_llm

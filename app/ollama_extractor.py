@@ -12,6 +12,7 @@ from app.extraction_utils import (
     QUALITY_THRESHOLD,
     assess_text_quality,
     filter_placeholders,
+    is_placeholder_value,
 )
 from app.schemas.student_documents import DOCUMENT_FIELD_GROUPS
 
@@ -20,6 +21,11 @@ logger = logging.getLogger(__name__)
 OLLAMA_IMAGE_MAX_SIDE = 1280
 GOOD_OCR_MIN_CHARS = 80
 GOOD_OCR_MIN_WORDS = 8
+DEFAULT_OLLAMA_CONFIDENCE = 0.7
+DEFAULT_NUM_PREDICT = 2048
+SMALL_DOCUMENT_NUM_PREDICT = 768
+KNOWN_DOCUMENT_NUM_PREDICT = 1536
+LARGE_ARRAY_NUM_PREDICT = 3072
 
 client = Client(host=settings.ollama_host)
 
@@ -29,16 +35,14 @@ caste/domicile certificates, forms, land records, society registration documents
 may be in English, Marathi, or a mix of both — read and extract regardless of language.
 
 Rules:
-- ALWAYS include a 'document_type' entry in 'fields' as your very first entry, classifying
-  the document using the categories given in the field list below. This is required even if
-  you're unsure — pick the closest match.
-- Only include fields you can actually find explicit evidence for in the document.
+- ALWAYS include document_type as a top-level key, classifying the document using the
+  categories given in its field description. This is required even if you're unsure — pick
+  the closest match.
+- Only include keys for values you can actually find explicit evidence for in the document.
 - Never guess or hallucinate — if a field isn't visibly present, DO NOT add it to the output
-  at all, in ANY language. Do not write "not mentioned" or any equivalent phrase in English,
-  Hindi, Marathi, or any other language — simply omit that field_name entirely from the
-  'fields' array.
-- Leave top-level arrays empty when the corresponding data is not visible in the document.
-- confidence is a 0.0-1.0 score for how certain you are about that field's value.
+  at all, in ANY language. Omit missing, blank, null, placeholder, and empty-array values.
+- Return one flat JSON object with the exact field keys listed below. Do not wrap fields in
+  a "fields" object or add confidence scores.
 - Normalize dates to YYYY-MM-DD.
 {marksheet_rules}
 - Reference/document numbers are ALWAYS a single field, even when part of the number is
@@ -68,7 +72,7 @@ GEOGRAPHIC_RULES = """Geographic rules:
 
 DATE_CONFLICT_RULES = """Date-reading rule:
 - When a date appears in words and numeric form, cross-check every numeric digit against the
-  words. If they conflict, lower confidence rather than guessing.
+  words. If they conflict, omit the date rather than guessing.
 """
 
 AADHAAR_RULES = """Aadhaar-specific rules:
@@ -114,18 +118,48 @@ def _detect_student_document_type(text: str | None) -> str | None:
     return matches[0] if len(matches) == 1 else None
 
 
-def _select_student_schema(text: str | None, schema: dict, array_field: str) -> dict:
+def _normalize_document_type_hint(document_type: str | None) -> str | None:
+    if not document_type or not document_type.strip():
+        return None
+
+    normalized = re.sub(r"[\s-]+", "_", document_type.strip().lower())
+    return {
+        "aadhar": "aadhaar_card",
+        "aadhar_card": "aadhaar_card",
+        "aadhaar": "aadhaar_card",
+        "pan": "pan_card",
+    }.get(normalized, normalized)
+
+
+def _resolve_student_document_type(
+    text: str | None, document_type: str | None = None
+) -> str | None:
+    hinted_type = _normalize_document_type_hint(document_type)
+    if hinted_type is not None:
+        return hinted_type
+    return _detect_student_document_type(text)
+
+
+def _select_student_schema(
+    text: str | None,
+    schema: dict,
+    array_field: str,
+    document_type: str | None = None,
+) -> dict:
+    if array_field != "subject_wise_marks":
+        return schema
+
     cleaned_text = (text or "").strip()
-    if (
-        array_field != "subject_wise_marks"
-        or len(cleaned_text) < GOOD_OCR_MIN_CHARS
+    document_type_hint = _normalize_document_type_hint(document_type)
+    if document_type_hint is None and (
+        len(cleaned_text) < GOOD_OCR_MIN_CHARS
         or len(cleaned_text.split()) < GOOD_OCR_MIN_WORDS
         or not _has_good_ocr_quality(cleaned_text)
     ):
         return schema
 
-    document_type = _detect_student_document_type(cleaned_text)
-    relevant_fields = DOCUMENT_FIELD_GROUPS.get(document_type)
+    resolved_document_type = _resolve_student_document_type(cleaned_text, document_type_hint)
+    relevant_fields = DOCUMENT_FIELD_GROUPS.get(resolved_document_type)
     if not relevant_fields:
         return schema
 
@@ -135,6 +169,25 @@ def _select_student_schema(text: str | None, schema: dict, array_field: str) -> 
         if field in relevant_fields
     }
     return selected_schema if "document_type" in selected_schema else schema
+
+
+def _get_num_predict(
+    text: str | None,
+    array_field: str,
+    schema_filtered: bool,
+    document_type: str | None = None,
+) -> int:
+    if array_field == "land_owners":
+        return LARGE_ARRAY_NUM_PREDICT
+    if not schema_filtered:
+        return DEFAULT_NUM_PREDICT
+
+    document_type = _resolve_student_document_type(text, document_type)
+    if document_type in {"aadhaar_card", "pan_card", "id_card"}:
+        return SMALL_DOCUMENT_NUM_PREDICT
+    if document_type == "marksheet":
+        return LARGE_ARRAY_NUM_PREDICT
+    return KNOWN_DOCUMENT_NUM_PREDICT
 
 
 def _has_good_ocr_quality(text: str) -> bool:
@@ -172,19 +225,27 @@ def _is_marksheet_document(text: str | None) -> bool:
     return has_marksheet_clue and not has_identity_clue
 
 
-def _build_system_prompt(text: str | None, array_field: str) -> str:
+def _build_system_prompt(
+    text: str | None, array_field: str, document_type: str | None = None
+) -> str:
     lowered_text = (text or "").lower()
-    has_aadhaar_clue = any(
-        clue in lowered_text for clue in ("aadhaar", "aadhar", "uidai", "आधार")
-    )
-    has_pan_clue = any(
-        clue in lowered_text
-        for clue in (
-            "pan card", "pan_card", "permanent account number", "income tax department",
-            "स्थायी लेखा संख्या",
+    document_type_hint = _normalize_document_type_hint(document_type)
+    if document_type_hint is not None:
+        has_aadhaar_clue = document_type_hint == "aadhaar_card"
+        has_pan_clue = document_type_hint == "pan_card"
+        has_marksheet_clue = document_type_hint == "marksheet"
+    else:
+        has_aadhaar_clue = any(
+            clue in lowered_text for clue in ("aadhaar", "aadhar", "uidai", "आधार")
         )
-    )
-    has_marksheet_clue = _is_marksheet_document(text)
+        has_pan_clue = any(
+            clue in lowered_text
+            for clue in (
+                "pan card", "pan_card", "permanent account number", "income tax department",
+                "स्थायी लेखा संख्या",
+            )
+        )
+        has_marksheet_clue = _is_marksheet_document(text)
     has_geographic_clue = any(
         clue in lowered_text
         for clue in ("taluka", "tal.", "village", "domicile", "khata", "survey number")
@@ -208,7 +269,7 @@ class ExtractionError(Exception):
 class FieldEntry(BaseModel):
     field_name: str
     value: str
-    confidence: float
+    confidence: float = DEFAULT_OLLAMA_CONFIDENCE
 
 class SubjectMark(BaseModel):
     subject: str
@@ -326,9 +387,53 @@ class ExtractionSchemaBase(BaseModel):
     fields: list[FieldEntry]
     subject_wise_marks: list[SubjectMark] = []
     land_owners: list[LandOwner] = []
-    # both remain valid pydantic fields on the class — but we only PROMPT for
-    # and PARSE the one relevant to this module, so the other stays empty and
-    # doesn't dilute the model's attention via the prompt text itself.
+    # Retained to parse the older wrapped response format.
+
+
+def _build_flat_output_schema(schema: dict, array_field: str) -> dict:
+    non_empty_string = {"type": "string", "minLength": 1}
+    properties = {}
+
+    for field in schema:
+        if field in {"subject_wise_marks", "land_owners"}:
+            if field != array_field:
+                continue
+            if field == "subject_wise_marks":
+                item_properties = {
+                    "subject": non_empty_string,
+                    "marks_obtained": non_empty_string,
+                    "max_marks": non_empty_string,
+                }
+                required = ["subject", "marks_obtained"]
+            else:
+                item_properties = {
+                    "khata_number": non_empty_string,
+                    "owner_name": non_empty_string,
+                    "area": non_empty_string,
+                    "assessment": non_empty_string,
+                }
+                required = ["khata_number", "owner_name"]
+            properties[field] = {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                    "type": "object",
+                    "properties": item_properties,
+                    "required": required,
+                    "additionalProperties": False,
+                },
+            }
+        else:
+            properties[field] = non_empty_string
+
+    output_schema = {
+        "type": "object",
+        "properties": properties,
+        "additionalProperties": False,
+    }
+    if "document_type" in properties:
+        output_schema["required"] = ["document_type"]
+    return output_schema
 
 
 def _resize_image_for_ollama(image_bytes: bytes) -> bytes:
@@ -347,24 +452,139 @@ def _resize_image_for_ollama(image_bytes: bytes) -> bytes:
         return output.getvalue()
 
 
+def _normalize_array_entries(
+    entries: list[dict],
+    entry_model: type[BaseModel],
+    required_fields: tuple[str, ...],
+    optional_fields: tuple[str, ...],
+) -> list[dict]:
+    normalized = []
+    for raw_entry in entries:
+        if not isinstance(raw_entry, dict):
+            raise ValueError("Array entries must be JSON objects")
+        if any(is_placeholder_value(raw_entry.get(field)) for field in required_fields):
+            continue
+
+        cleaned_entry = {
+            field: value
+            for field, value in raw_entry.items()
+            if not is_placeholder_value(value)
+        }
+        entry = entry_model.model_validate(cleaned_entry).model_dump()
+        normalized_entry = {field: entry[field] for field in required_fields}
+        normalized_entry.update({
+            field: entry[field]
+            for field in optional_fields
+            if not is_placeholder_value(entry.get(field))
+        })
+        normalized.append(normalized_entry)
+    return normalized
+
+
+def _parse_ollama_content(
+    content: str, schema: dict, array_field: str
+) -> tuple[dict, dict]:
+    try:
+        data = json.loads(content)
+    except json.JSONDecodeError as error:
+        raise ExtractionError(f"Ollama returned invalid JSON: {error}") from error
+
+    if not isinstance(data, dict):
+        raise ExtractionError("Ollama output must be a JSON object")
+
+    extracted = {}
+    confidence = {}
+    raw_subject_marks = data.get("subject_wise_marks")
+    raw_land_owners = data.get("land_owners")
+
+    if "fields" in data:
+        try:
+            parsed = ExtractionSchemaBase.model_validate(data)
+        except Exception as error:
+            raise ExtractionError(f"Ollama returned invalid legacy output: {error}") from error
+
+        raw_subject_marks = [
+            entry.model_dump() for entry in parsed.subject_wise_marks
+        ] or raw_subject_marks
+        raw_land_owners = [
+            entry.model_dump() for entry in parsed.land_owners
+        ] or raw_land_owners
+
+        for entry in parsed.fields:
+            if entry.field_name in schema and not is_placeholder_value(entry.value):
+                extracted[entry.field_name] = entry.value.strip()
+                confidence[entry.field_name] = DEFAULT_OLLAMA_CONFIDENCE
+            elif array_field == "subject_wise_marks" and entry.field_name in {
+                "subjects", "subject_wise_marks", "subjects_marks",
+            }:
+                raw_subject_marks = _parse_subjects_fallback(entry.value) or raw_subject_marks
+            elif array_field == "land_owners" and entry.field_name in {
+                "land_owners", "landowners", "owners",
+            }:
+                raw_land_owners = _parse_keyvalue_list_fallback(
+                    entry.value, ["khata_number", "owner_name"]
+                ) or raw_land_owners
+    else:
+        for field, value in data.items():
+            if field not in schema or field in {"subject_wise_marks", "land_owners"}:
+                continue
+            if is_placeholder_value(value) or isinstance(value, (dict, list, bool)):
+                continue
+
+            normalized_value = str(value).strip()
+            if not is_placeholder_value(normalized_value):
+                extracted[field] = normalized_value
+                confidence[field] = DEFAULT_OLLAMA_CONFIDENCE
+
+    try:
+        if array_field == "subject_wise_marks" and isinstance(raw_subject_marks, list):
+            marks = _normalize_array_entries(
+                raw_subject_marks,
+                SubjectMark,
+                ("subject", "marks_obtained"),
+                ("max_marks",),
+            )
+            if marks:
+                extracted["subjects_marks"] = marks
+                confidence["subjects_marks"] = DEFAULT_OLLAMA_CONFIDENCE
+        elif array_field == "land_owners" and isinstance(raw_land_owners, list):
+            owners = _normalize_array_entries(
+                raw_land_owners,
+                LandOwner,
+                ("khata_number", "owner_name"),
+                ("area", "assessment"),
+            )
+            if owners:
+                extracted["land_owners"] = owners
+                confidence["land_owners"] = DEFAULT_OLLAMA_CONFIDENCE
+    except Exception as error:
+        raise ExtractionError(f"Ollama returned an invalid structured array: {error}") from error
+
+    extracted, confidence = filter_placeholders(extracted, confidence)
+    return extracted, confidence
+
+
 async def extract_with_ollama(
     text: str | None, image_bytes: bytes | None, media_type: str | None,
-    schema: dict, array_field: str,
+    schema: dict, array_field: str, document_type: str | None = None,
 ) -> dict:
+    document_type_hint = document_type if array_field == "subject_wise_marks" else None
     full_schema = schema
-    schema = _select_student_schema(text, schema, array_field)
+    schema = _select_student_schema(text, schema, array_field, document_type_hint)
     schema_filtered = len(schema) < len(full_schema)
+    num_predict = _get_num_predict(text, array_field, schema_filtered, document_type_hint)
     field_list = "\n".join(f"- {k}: {v}" for k, v in schema.items())
 
-    if array_field == "subject_wise_marks" and _is_marksheet_document(text):
+    resolved_document_type = _resolve_student_document_type(text, document_type_hint)
+    if array_field == "subject_wise_marks" and (
+        resolved_document_type == "marksheet"
+        or (document_type_hint is None and _is_marksheet_document(text))
+    ):
         array_instruction = (
-            f"IMPORTANT — subject-wise marks: do NOT create a field_name called 'subjects', "
-            f"'subject_wise_marks', or 'subjects_marks' inside 'fields'. Instead, use the "
-            f"separate top-level 'subject_wise_marks' array. Add one entry per subject there, "
-            f"with 'subject', 'marks_obtained', and 'max_marks'. CRITICAL: marks_obtained must "
-            f"be copied EXACTLY as the single number printed in that subject's marks column."
-            f"CRITICAL: marks_obtained must be copied EXACTLY as the single number printed in that "
-            f"subject's marks column — character by character, do not calculate, split, sum, round, or "
+            f"IMPORTANT — put subject-wise marks in the top-level 'subject_wise_marks' array, "
+            f"with one entry per subject and keys 'subject', 'marks_obtained', and 'max_marks'. "
+            f"Copy marks_obtained EXACTLY as the single number printed in that subject's marks "
+            f"column — character by character; do not calculate, split, sum, round, or "
             f"infer it from max_marks or any other value. Composite/vocational subjects can have "
             f"max_marks greater than 100 (e.g. 200), and their marks_obtained can correctly be a "
             f"3-digit number greater than 100 (e.g. '186') — do NOT truncate or reduce a 3-digit mark "
@@ -374,16 +594,17 @@ async def extract_with_ollama(
     elif array_field == "land_owners":
         array_instruction = (
             f"IMPORTANT — for land records with multiple owners/khatedars, use the top-level "
-            f"'land_owners' array, NOT a field_name inside 'fields'. One entry per owner, with "
+            f"'land_owners' array. One entry per owner, with "
             f"khata_number, owner_name, area, and assessment."
         )
     else:
         array_instruction = ""
 
     user_prompt = (
-        f"{_build_system_prompt(text, array_field)}\n\n"
-        f"Extract any of these fields present in the document. For each one found, "
-        f"add an entry to 'fields' with field_name (must match exactly), value, and confidence.\n\n{field_list}\n\n"
+        f"{_build_system_prompt(text, array_field, document_type_hint)}\n\n"
+        f"Extract only values supported by the document. Return one flat JSON object using "
+        f"the exact keys below. Omit missing or empty values; do not include confidence.\n\n"
+        f"{field_list}\n\n"
         f"{array_instruction}"
     )
     if text:
@@ -402,25 +623,26 @@ async def extract_with_ollama(
 
     logger.info(
         "Sending request to Ollama model %s with user prompt length %d, schema fields %d "
-        "(filtered=%s), \nSchema:\n%s",
+        "(filtered=%s, num_predict=%d), \nSchema:\n%s",
         settings.ollama_model,
         len(user_prompt),
         len(schema),
         schema_filtered,
+        num_predict,
         schema
     )
 
     response = client.chat(
         model=settings.ollama_model,
         messages=[message],
-        format=ExtractionSchemaBase.model_json_schema(),
+        format=_build_flat_output_schema(schema, array_field),
         options={
             "temperature": 0,
             "top_k": 1,
             "num_ctx": 12288,
-            "num_predict": 2048,
-            "num_thread": 16,
-            "repeat_penalty": 1.05,
+            "num_predict": num_predict,
+            "num_thread": 10,
+            "repeat_penalty": 1.0,
         },
         think=False,
         keep_alive=keep_alive_value,
@@ -446,7 +668,7 @@ async def extract_with_ollama(
         total_duration = getattr(response, "total_duration", None)
 
     if content is None:
-        logger.error(f"Ollama response had no message content. Full response: {response}")
+        logger.error("Ollama response had no message content")
         raise ExtractionError("Ollama response contained no content")
 
     if not isinstance(content, str) or not content.strip():
@@ -473,61 +695,11 @@ async def extract_with_ollama(
             f"Ollama returned empty content (done_reason={done_reason or 'unknown'})"
         )
 
-    logger.info(f"Ollama raw content: {content!r}")
-
+    logger.info("Ollama returned response content length %d", len(content))
     try:
-        parsed = ExtractionSchemaBase.model_validate_json(content)
-    except Exception as e:
-        logger.error(f"Failed to parse Ollama content: {e}. Raw content: {content!r}")
-        raise ExtractionError(f"Ollama returned unparseable structured output: {e}")
+        extracted, confidence = _parse_ollama_content(content, schema, array_field)
+    except ExtractionError as error:
+        logger.error("Failed to parse Ollama structured output: %s", error)
+        raise
 
-    extracted = {}
-    confidence = {}
-    for entry in parsed.fields:
-        if entry is not None and entry.field_name in schema:
-            extracted[entry.field_name] = entry.value
-            confidence[entry.field_name] = entry.confidence
-
-    # only attempt recovery/parsing for the array relevant to THIS module
-    if array_field == "subject_wise_marks":
-        SUBJECT_FIELD_ALIASES = {"subjects", "subject_wise_marks", "subjects_marks"}
-        recovered = None
-        for alias in SUBJECT_FIELD_ALIASES:
-            if alias in extracted:
-                raw_value = extracted.pop(alias)
-                confidence.pop(alias, None)
-                recovered = _parse_subjects_fallback(raw_value)
-                break
-
-        if recovered:
-            extracted["subjects_marks"] = recovered
-            confidence["subjects_marks"] = 0.85
-        elif parsed.subject_wise_marks:
-            extracted["subjects_marks"] = [
-                {"subject": s.subject, "marks_obtained": s.marks_obtained, "max_marks": s.max_marks}
-                for s in parsed.subject_wise_marks
-            ]
-            confidence["subjects_marks"] = 1.0
-
-    elif array_field == "land_owners":
-        LAND_OWNER_ALIASES = {"land_owners", "landowners", "owners"}
-        recovered = None
-        for alias in LAND_OWNER_ALIASES:
-            if alias in extracted:
-                raw_value = extracted.pop(alias)
-                confidence.pop(alias, None)
-                recovered = _parse_keyvalue_list_fallback(raw_value, ["khata_number", "owner_name"])
-                break
-
-        if recovered:
-            extracted["land_owners"] = recovered
-            confidence["land_owners"] = 0.85
-        elif parsed.land_owners:
-            extracted["land_owners"] = [
-                {"khata_number": o.khata_number, "owner_name": o.owner_name, "area": o.area, "assessment": o.assessment}
-                for o in parsed.land_owners
-            ]
-            confidence["land_owners"] = 1.0
-
-    extracted, confidence = filter_placeholders(extracted, confidence)
     return {"extracted_fields": extracted, "confidence": confidence}

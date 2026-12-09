@@ -6,6 +6,31 @@ from app.extractor import extract_fields_from_bytes
 
 
 class ExtractorMergeTests(unittest.TestCase):
+    def test_document_type_is_forwarded_to_ollama(self):
+        llm_result = {"extracted_fields": {}, "confidence": {}}
+
+        with patch(
+            "app.extractor.get_document_text_with_source",
+            return_value=("OCR text", "ocr"),
+        ), patch(
+            "app.extractor.extract_with_rules",
+            return_value={"extracted_fields": {}, "confidence": {}},
+        ), patch("app.extractor.settings.llm_provider", "ollama"), patch(
+            "app.extractor.settings.enable_llm_fallback", True
+        ), patch(
+            "app.ollama_extractor.extract_with_ollama",
+            new=AsyncMock(return_value=llm_result),
+        ) as ollama:
+            asyncio.run(
+                extract_fields_from_bytes(
+                    b"document-image",
+                    "image/png",
+                    document_type="pan_card",
+                )
+            )
+
+        self.assertEqual(ollama.await_args.kwargs["document_type"], "pan_card")
+
     def test_ollama_overwrites_regex_fields_and_keeps_regex_only_fields(self):
         regex_result = {
             "extracted_fields": {

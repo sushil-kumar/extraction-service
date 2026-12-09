@@ -24,7 +24,12 @@ async def health():
 
 
 @app.post("/extract", response_model=ExtractionResponse)
-async def extract(file: UploadFile = File(...), profile: str | None = None, module: str | None = None):
+async def extract(
+    file: UploadFile = File(...),
+    profile: str | None = None,
+    module: str | None = None,
+    document_type: str | None = None,
+):
     start_time = time.perf_counter()
 
     if file.content_type not in ALLOWED_CONTENT_TYPES:
@@ -37,7 +42,13 @@ async def extract(file: UploadFile = File(...), profile: str | None = None, modu
         raise HTTPException(status_code=400, detail="Empty file")
 
     try:
-        result = await extract_fields_from_bytes(file_bytes, file.content_type, profile_name=profile, module=module)
+        result = await extract_fields_from_bytes(
+            file_bytes,
+            file.content_type,
+            profile_name=profile,
+            module=module,
+            document_type=document_type,
+        )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
