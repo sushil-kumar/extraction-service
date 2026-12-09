@@ -3,15 +3,23 @@ import re
 import ast
 import logging
 import io
+import unicodedata
 from ollama import Client
 from pydantic import BaseModel
 from PIL import Image
 from app.config import settings
-from app.extraction_utils import filter_placeholders
+from app.extraction_utils import (
+    QUALITY_THRESHOLD,
+    assess_text_quality,
+    filter_placeholders,
+)
+from app.schemas.student_documents import DOCUMENT_FIELD_GROUPS
 
 logger = logging.getLogger(__name__)
 
 OLLAMA_IMAGE_MAX_SIDE = 1280
+GOOD_OCR_MIN_CHARS = 80
+GOOD_OCR_MIN_WORDS = 8
 
 client = Client(host=settings.ollama_host)
 
@@ -75,6 +83,77 @@ PAN_RULES = """PAN-specific rules:
 - A PAN may be printed on its own line without a nearby label. Extract a standalone code in
   the exact format five uppercase letters, four digits, one uppercase letter as pan_number.
 """
+
+
+def _detect_student_document_type(text: str | None) -> str | None:
+    lowered_text = (text or "").lower()
+    document_clues = {
+        "aadhaar_card": ("aadhaar", "aadhar", "uidai", "आधार"),
+        "pan_card": (
+            "pan card", "pan_card", "permanent account number",
+            "income tax department", "स्थायी लेखा संख्या",
+        ),
+        "marksheet": (
+            "marksheet", "mark sheet", "statement of marks", "marks obtained", "total marks",
+        ),
+        "leaving_certificate": (
+            "leaving certificate", "school leaving", "transfer certificate",
+        ),
+        "caste_certificate": ("caste certificate", "community certificate", "जात प्रमाणपत्र"),
+        "domicile_certificate": (
+            "domicile certificate", "residence certificate", "अधिवास प्रमाणपत्र",
+        ),
+        "income_certificate": ("income certificate", "उत्पन्न प्रमाणपत्र"),
+        "id_card": ("identity card", "student id card", "school id card", "college id card"),
+    }
+    matches = [
+        document_type
+        for document_type, clues in document_clues.items()
+        if any(clue in lowered_text for clue in clues)
+    ]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _select_student_schema(text: str | None, schema: dict, array_field: str) -> dict:
+    cleaned_text = (text or "").strip()
+    if (
+        array_field != "subject_wise_marks"
+        or len(cleaned_text) < GOOD_OCR_MIN_CHARS
+        or len(cleaned_text.split()) < GOOD_OCR_MIN_WORDS
+        or not _has_good_ocr_quality(cleaned_text)
+    ):
+        return schema
+
+    document_type = _detect_student_document_type(cleaned_text)
+    relevant_fields = DOCUMENT_FIELD_GROUPS.get(document_type)
+    if not relevant_fields:
+        return schema
+
+    selected_schema = {
+        field: description
+        for field, description in schema.items()
+        if field in relevant_fields
+    }
+    return selected_schema if "document_type" in selected_schema else schema
+
+
+def _has_good_ocr_quality(text: str) -> bool:
+    if assess_text_quality(text) >= QUALITY_THRESHOLD:
+        return True
+
+    if not any("\u0900" <= character <= "\u097f" for character in text):
+        return False
+
+    tokens = text.split()
+    usable_tokens = sum(
+        1
+        for token in tokens
+        if sum(
+            unicodedata.category(character)[0] in {"L", "M", "N"}
+            for character in token
+        ) >= 2
+    )
+    return bool(tokens) and usable_tokens / len(tokens) >= QUALITY_THRESHOLD
 
 
 def _is_marksheet_document(text: str | None) -> bool:
@@ -272,6 +351,9 @@ async def extract_with_ollama(
     text: str | None, image_bytes: bytes | None, media_type: str | None,
     schema: dict, array_field: str,
 ) -> dict:
+    full_schema = schema
+    schema = _select_student_schema(text, schema, array_field)
+    schema_filtered = len(schema) < len(full_schema)
     field_list = "\n".join(f"- {k}: {v}" for k, v in schema.items())
 
     if array_field == "subject_wise_marks" and _is_marksheet_document(text):
@@ -318,8 +400,15 @@ async def extract_with_ollama(
     if image_bytes:
         message["images"] = [_resize_image_for_ollama(image_bytes)]
 
-    logger.info("Sending request to Ollama model %s with user prompt length %d, Prompt:\n%s",
-                settings.ollama_model, len(user_prompt), user_prompt)
+    logger.info(
+        "Sending request to Ollama model %s with user prompt length %d, schema fields %d "
+        "(filtered=%s), \nSchema:\n%s",
+        settings.ollama_model,
+        len(user_prompt),
+        len(schema),
+        schema_filtered,
+        schema
+    )
 
     response = client.chat(
         model=settings.ollama_model,
@@ -331,7 +420,7 @@ async def extract_with_ollama(
             "num_ctx": 12288,
             "num_predict": 2048,
             "num_thread": 16,
-            "repeat_penalty": 1.0,
+            "repeat_penalty": 1.05,
         },
         think=False,
         keep_alive=keep_alive_value,

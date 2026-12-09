@@ -6,9 +6,11 @@ from unittest.mock import patch
 
 from PIL import Image
 
+from app.schemas.student_documents import MASTER_SCHEMA
 from app.ollama_extractor import (
     ExtractionError,
     _build_system_prompt,
+    _select_student_schema,
     extract_with_ollama,
 )
 
@@ -20,6 +22,82 @@ def make_image_bytes(width, height):
 
 
 class OllamaExtractorTests(unittest.TestCase):
+    def test_good_aadhaar_ocr_selects_relevant_student_fields(self):
+        ocr_text = (
+            "Government of India Aadhaar Card Unique Identification Authority of India "
+            "Name Ravi Kumar Date of Birth 1990 01 02 Gender Male Address Pune Maharashtra "
+            "Aadhaar Number 1234 5678 9012"
+        )
+
+        schema = _select_student_schema(ocr_text, MASTER_SCHEMA, "subject_wise_marks")
+
+        self.assertIn("aadhaar_number", schema)
+        self.assertIn("candidate_name", schema)
+        self.assertNotIn("roll_number", schema)
+        self.assertNotIn("percentage", schema)
+
+    def test_good_marathi_aadhaar_ocr_selects_relevant_student_fields(self):
+        ocr_text = (
+            "भारत सरकार आधार कार्ड भारतीय विशिष्ट ओळख प्राधिकरण नाव रवी कुमार "
+            "जन्म तारीख लिंग पुरुष पत्ता पुणे महाराष्ट्र आधार क्रमांक १२३४५६७८९०१२"
+        )
+
+        schema = _select_student_schema(ocr_text, MASTER_SCHEMA, "subject_wise_marks")
+
+        self.assertIn("aadhaar_number", schema)
+        self.assertNotIn("percentage", schema)
+
+    def test_weak_or_unrecognized_ocr_keeps_full_student_schema(self):
+        weak_text = "Aadhaar card 12 34"
+        unknown_text = (
+            "A government document with readable text, but no recognized student "
+            "document category, number, or title."
+        )
+
+        self.assertIs(
+            _select_student_schema(weak_text, MASTER_SCHEMA, "subject_wise_marks"),
+            MASTER_SCHEMA,
+        )
+        self.assertIs(
+            _select_student_schema(unknown_text, MASTER_SCHEMA, "subject_wise_marks"),
+            MASTER_SCHEMA,
+        )
+
+    def test_extraction_prompt_uses_filtered_student_fields(self):
+        ocr_text = (
+            "Government of India Aadhaar Card Unique Identification Authority of India "
+            "Name Ravi Kumar Date of Birth 1990 01 02 Gender Male Address Pune Maharashtra "
+            "Aadhaar Number 1234 5678 9012"
+        )
+        response = {
+            "message": {
+                "content": json.dumps(
+                    {
+                        "fields": [
+                            {"field_name": "candidate_name", "value": "Ravi Kumar", "confidence": 0.9},
+                            {"field_name": "percentage", "value": "90", "confidence": 0.9},
+                        ]
+                    }
+                )
+            }
+        }
+
+        with patch("app.ollama_extractor.client.chat", return_value=response) as chat:
+            result = asyncio.run(
+                extract_with_ollama(
+                    ocr_text,
+                    None,
+                    None,
+                    MASTER_SCHEMA,
+                    "subject_wise_marks",
+                )
+            )
+
+        prompt = chat.call_args.kwargs["messages"][0]["content"]
+        self.assertIn("- aadhaar_number:", prompt)
+        self.assertNotIn("- percentage:", prompt)
+        self.assertEqual(result["extracted_fields"], {"candidate_name": "Ravi Kumar"})
+
     def test_aadhaar_prompt_omits_unrelated_document_rules(self):
         prompt = _build_system_prompt(
             "Government of India\nAadhaar\nUnique Identification Authority of India",
