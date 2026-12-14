@@ -137,6 +137,34 @@ class OllamaExtractorTests(unittest.TestCase):
         self.assertEqual(result["extracted_fields"], {"candidate_name": "Ravi Kumar"})
         self.assertEqual(result["confidence"], {"candidate_name": 0.7})
 
+    def test_reliable_ocr_sends_text_without_image(self):
+        ocr_text = (
+            "Government of India Aadhaar Card Unique Identification Authority of India "
+            "Name Ravi Kumar Date of Birth 1990 01 02 Gender Male Address Pune Maharashtra "
+            "Aadhaar Number 1234 5678 9012"
+        )
+        image_bytes = make_image_bytes(16, 16)
+        response = {
+            "message": {
+                "content": json.dumps({"candidate_name": "Ravi Kumar"})
+            }
+        }
+
+        with patch("app.ollama_extractor.client.chat", return_value=response) as chat:
+            asyncio.run(
+                extract_with_ollama(
+                    ocr_text,
+                    image_bytes,
+                    "image/png",
+                    MASTER_SCHEMA,
+                    "subject_wise_marks",
+                )
+            )
+
+        message = chat.call_args.kwargs["messages"][0]
+        self.assertIn(ocr_text, message["content"])
+        self.assertNotIn("images", message)
+
     def test_explicit_document_type_filters_prompt_and_enables_type_rules(self):
         image_bytes = make_image_bytes(16, 16)
         response = {
