@@ -92,23 +92,31 @@ PAN_RULES = """PAN-specific rules:
 def _detect_student_document_type(text: str | None) -> str | None:
     lowered_text = (text or "").lower()
     document_clues = {
-        "aadhaar_card": ("aadhaar", "aadhar", "uidai", "आधार"),
+        "aadhaar_card": (
+            "aadhaar", "aadhar", "uidai", "आधार"
+        ),
         "pan_card": (
-            "pan card", "pan_card", "permanent account number",
+            "pan", "pan card", "pan_card", "permanent account number",
             "income tax department", "स्थायी लेखा संख्या",
         ),
         "marksheet": (
             "marksheet", "mark sheet", "statement of marks", "marks obtained", "total marks",
         ),
         "leaving_certificate": (
-            "leaving certificate", "school leaving", "transfer certificate",
+            "leaving certificate", "school leaving", "transfer certificate", "leaving", "transfer",
         ),
-        "caste_certificate": ("caste certificate", "community certificate", "जात प्रमाणपत्र"),
+        "caste_certificate": (
+            "caste", "caste certificate", "community certificate", "जात प्रमाणपत्र"
+        ),
         "domicile_certificate": (
-            "domicile certificate", "residence certificate", "अधिवास प्रमाणपत्र",
+            "domicile", "domicile certificate", "residence certificate", "अधिवास प्रमाणपत्र",
         ),
-        "income_certificate": ("income certificate", "उत्पन्न प्रमाणपत्र"),
-        "id_card": ("identity card", "student id card", "school id card", "college id card"),
+        "income_certificate": (
+            "income", "income certificate", "उत्पन्न प्रमाणपत्र"
+        ),
+        "id_card": (
+            "identity card", "student id card", "school id card", "college id card"
+        ),
     }
     matches = [
         document_type
@@ -151,11 +159,7 @@ def _select_student_schema(
 
     cleaned_text = (text or "").strip()
     document_type_hint = _normalize_document_type_hint(document_type)
-    if document_type_hint is None and (
-        len(cleaned_text) < GOOD_OCR_MIN_CHARS
-        or len(cleaned_text.split()) < GOOD_OCR_MIN_WORDS
-        or not _has_good_ocr_quality(cleaned_text)
-    ):
+    if document_type_hint is None and not _has_reliable_ocr(cleaned_text):
         return schema
 
     resolved_document_type = _resolve_student_document_type(cleaned_text, document_type_hint)
@@ -207,6 +211,15 @@ def _has_good_ocr_quality(text: str) -> bool:
         ) >= 2
     )
     return bool(tokens) and usable_tokens / len(tokens) >= QUALITY_THRESHOLD
+
+
+def _has_reliable_ocr(text: str | None) -> bool:
+    cleaned_text = (text or "").strip()
+    return (
+        len(cleaned_text) >= GOOD_OCR_MIN_CHARS
+        and len(cleaned_text.split()) >= GOOD_OCR_MIN_WORDS
+        and _has_good_ocr_quality(cleaned_text)
+    )
 
 
 def _is_marksheet_document(text: str | None) -> bool:
@@ -607,8 +620,9 @@ async def extract_with_ollama(
         f"{field_list}\n\n"
         f"{array_instruction}"
     )
-    if text:
-        user_prompt += f"\n\nDocument text extracted from all pages:\n{text[:15000]}"
+    # if text and _has_reliable_ocr(text):
+    #     logger.info("Sending OCR text to Ollama model")
+    #     user_prompt += f"\n\nDocument text extracted from all pages:\n{text[:15000]}"
 
     if not text and not image_bytes:
         raise ExtractionError("No text or image available for extraction")
@@ -618,7 +632,8 @@ async def extract_with_ollama(
         keep_alive_value = -1
 
     message = {"role": "user", "content": user_prompt}
-    if image_bytes:
+    if image_bytes : #and not _has_reliable_ocr(text):
+        logger.info("Sending image to Ollama model")
         message["images"] = [_resize_image_for_ollama(image_bytes)]
 
     logger.info(
@@ -641,7 +656,7 @@ async def extract_with_ollama(
             "top_k": 1,
             "num_ctx": 12288,
             "num_predict": num_predict,
-            "num_thread": 10,
+            "num_thread": 6,
             "repeat_penalty": 1.0,
         },
         think=False,
